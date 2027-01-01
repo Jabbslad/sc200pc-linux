@@ -29,6 +29,11 @@
 
 #define SC200PC_DRV_NAME "sc200pc"
 
+static bool auto_vts = true;
+module_param(auto_vts, bool, 0644);
+MODULE_PARM_DESC(auto_vts,
+		 "Dynamically expand VTS up to 15 fps (66.6 ms) in low light for lower noise (default: true)");
+
 /* Register addresses (SmartSens SC20x family, verified against SC202CS). */
 #define SC200PC_REG_SLEEP_MODE		0x0100
 #define SC200PC_REG_SOFT_RESET		0x0103
@@ -69,7 +74,8 @@
 #define SC200PC_HEIGHT			1088
 #define SC200PC_FPS			30
 #define SC200PC_HTS			0x047e	/* 1150 internal clocks/line */
-#define SC200PC_VTS_DEF			0x08d4	/* 2260 lines/frame */
+#define SC200PC_VTS_DEF			0x08d4	/* 2260 lines/frame (30 fps) */
+#define SC200PC_VTS_LOWLIGHT		(SC200PC_VTS_DEF * 2) /* 4520 lines (15 fps) */
 #define SC200PC_VTS_MIN			(SC200PC_HEIGHT + 8)
 #define SC200PC_VTS_MAX			0x7fff
 
@@ -98,6 +104,7 @@
 #define SC200PC_EXPOSURE_MIN		1
 #define SC200PC_EXPOSURE_MAX_MARGIN	8
 #define SC200PC_EXPOSURE_MAX		(SC200PC_VTS_DEF - SC200PC_EXPOSURE_MAX_MARGIN)
+#define SC200PC_EXPOSURE_MAX_LOWLIGHT	(SC200PC_VTS_LOWLIGHT - SC200PC_EXPOSURE_MAX_MARGIN)
 #define SC200PC_EXPOSURE_DEFAULT	0x08b0
 #define SC200PC_ANALOGUE_GAIN_MIN	0x10
 #define SC200PC_ANALOGUE_GAIN_MAX	0xf8	/* 8x coarse * 1.94x fine, as Windows clamps */
@@ -338,6 +345,7 @@ struct sc200pc {
 	struct v4l2_ctrl *test_pattern;
 
 	u16  cur_vts;
+	u16  user_vts;
 	bool streaming;
 	u32 xclk_freq;
 	u32 mipi_lanes;
@@ -437,19 +445,17 @@ static int sc200pc_write_array(struct sc200pc *sensor,
 	return 0;
 }
 
+static int sc200pc_set_vts(struct sc200pc *sensor, u16 vts);
+
 static u32 sc200pc_exposure_max(const struct sc200pc *sensor)
 {
+	u32 vts_cap = sensor->user_vts;
+
+	if (auto_vts)
+		vts_cap = max_t(u32, vts_cap, SC200PC_VTS_LOWLIGHT);
+
 	return max_t(u32, SC200PC_EXPOSURE_MIN,
-		     sensor->cur_vts - SC200PC_EXPOSURE_MAX_MARGIN);
-}
-
-static void sc200pc_update_exposure_range(struct sc200pc *sensor)
-{
-	u32 max_exp = sc200pc_exposure_max(sensor);
-	u32 def_exp = min_t(u32, SC200PC_EXPOSURE_DEFAULT, max_exp);
-
-	__v4l2_ctrl_modify_range(sensor->exposure,
-				 SC200PC_EXPOSURE_MIN, max_exp, 1, def_exp);
+		     vts_cap - SC200PC_EXPOSURE_MAX_MARGIN);
 }
 
 static void sc200pc_log_key_regs(struct sc200pc *sensor, const char *tag)
@@ -486,14 +492,32 @@ static void sc200pc_log_key_regs(struct sc200pc *sensor, const char *tag)
 
 static int sc200pc_set_exposure(struct sc200pc *sensor, u32 exposure)
 {
+	u16 target_vts = sensor->user_vts;
 	int ret;
 
 	/*
 	 * SmartSens SC20x-family sensors encode coarse integration time as a
 	 * 12.4 fixed-point value across 0x3e00..0x3e02.
+	 *
+	 * When auto_vts is enabled, keep 30 fps (VTS=2260) for exposure <= 2252
+	 * and expand VTS smoothly up to 4520 (15 fps / 66.6 ms) in low light so
+	 * the sensor collects up to 2x more physical light before raising gain.
 	 */
 	exposure = clamp_t(u32, exposure,
 			   SC200PC_EXPOSURE_MIN, sc200pc_exposure_max(sensor));
+
+	if (auto_vts)
+		target_vts = clamp_t(u32,
+				     max_t(u32, sensor->user_vts,
+					   exposure + SC200PC_EXPOSURE_MAX_MARGIN),
+				     SC200PC_VTS_MIN, SC200PC_VTS_MAX);
+
+	/* Expand VTS before raising exposure to avoid frame truncation. */
+	if (target_vts > sensor->cur_vts) {
+		ret = sc200pc_set_vts(sensor, target_vts);
+		if (ret)
+			return ret;
+	}
 
 	ret = sc200pc_write_reg(sensor, SC200PC_REG_EXPOSURE_H,
 			       (exposure >> 12) & 0x0f);
@@ -505,8 +529,16 @@ static int sc200pc_set_exposure(struct sc200pc *sensor, u32 exposure)
 	if (ret)
 		return ret;
 
-	return sc200pc_write_reg(sensor, SC200PC_REG_EXPOSURE_L,
-				 (exposure & 0x0f) << 4);
+	ret = sc200pc_write_reg(sensor, SC200PC_REG_EXPOSURE_L,
+				(exposure & 0x0f) << 4);
+	if (ret)
+		return ret;
+
+	/* Shrink VTS back toward 30 fps after lowering exposure. */
+	if (target_vts < sensor->cur_vts)
+		return sc200pc_set_vts(sensor, target_vts);
+
+	return 0;
 }
 
 /*
@@ -669,13 +701,18 @@ static int sc200pc_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_VBLANK: {
 		u16 vts = ctrl->val + SC200PC_HEIGHT;
 
+		sensor->user_vts = vts;
 		if (sensor->streaming) {
-			ret = sc200pc_set_vts(sensor, vts);
+			u16 target_vts = vts;
+
+			if (auto_vts)
+				target_vts = max_t(u16, vts,
+						   sensor->exposure->val +
+						   SC200PC_EXPOSURE_MAX_MARGIN);
+			ret = sc200pc_set_vts(sensor, target_vts);
 		} else {
 			sensor->cur_vts = vts;
 		}
-		if (!ret)
-			sc200pc_update_exposure_range(sensor);
 		break;
 	}
 	case V4L2_CID_HBLANK:
@@ -1144,6 +1181,7 @@ static int sc200pc_probe(struct i2c_client *client)
 	sensor->fmt.colorspace = V4L2_COLORSPACE_RAW;
 
 	sensor->cur_vts = SC200PC_VTS_DEF;
+	sensor->user_vts = SC200PC_VTS_DEF;
 
 	ret = v4l2_ctrl_handler_init(&sensor->ctrls, 11);
 	if (ret)
@@ -1190,7 +1228,8 @@ static int sc200pc_probe(struct i2c_client *client)
 	sensor->exposure = v4l2_ctrl_new_std(&sensor->ctrls, &sc200pc_ctrl_ops,
 					     V4L2_CID_EXPOSURE,
 					     SC200PC_EXPOSURE_MIN,
-					     SC200PC_EXPOSURE_MAX,
+					     auto_vts ? SC200PC_EXPOSURE_MAX_LOWLIGHT :
+							SC200PC_EXPOSURE_MAX,
 					     1, SC200PC_EXPOSURE_DEFAULT);
 
 	/*
@@ -1210,8 +1249,6 @@ static int sc200pc_probe(struct i2c_client *client)
 						 SC200PC_DIGITAL_GAIN_MIN,
 						 SC200PC_DIGITAL_GAIN_MAX,
 						 1, SC200PC_DIGITAL_GAIN_DEFAULT);
-
-	sc200pc_update_exposure_range(sensor);
 
 	sensor->test_pattern =
 		v4l2_ctrl_new_std_menu_items(&sensor->ctrls, &sc200pc_ctrl_ops,
