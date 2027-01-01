@@ -1,30 +1,36 @@
 # SPDX-License-Identifier: CC0-1.0
 #
-# Tuning file for the Samsung/SmartSens SC200PC (ACPI SSLC2000).
+# Refined tuning file for Samsung/SmartSens SC200PC (ACPI SSLC2000)
+# Paired with PR #3 analogue-gain fix (coarse 0x3e08 + fine 0x3e09).
 #
-# Green row MUST be identity [0, 1, 0] — any cross-terms in the green
-# row feed back through AWB and reintroduce a green cast. Saturation
-# comes only from boosting R and B channels.
+# - Fixed BlackLevel (4352 / 16-bit) eliminates gray shadow haze without
+#   crushing dark hair/shadow details.
+# - Green row stays pure [0, g, 0] to prevent AWB green-cast feedback.
+# - Moderate off-diagonals preserve natural skin tones while avoiding
+#   chroma-noise amplification at high indoor gains.
+# - Overall CCM gain (~0.75) prevents SoftISP highlight clipping on faces
+#   and white clothing while keeping bright, clean midtones.
 %YAML 1.1
 ---
 version: 1
 algorithms:
   - BlackLevel:
+      blackLevel: 4352
   - Awb:
   - Ccm:
       ccms:
         - ct: 2700
-          ccm: [ 1.30, -0.25, -0.05,
-                 0.00,  0.90,  0.00,
-                -0.05, -0.25,  1.30 ]
+          ccm: [ 0.84, -0.07, -0.02,
+                 0.00,  0.68,  0.00,
+                -0.02, -0.07,  0.84 ]
         - ct: 4800
-          ccm: [ 1.25, -0.20, -0.05,
-                 0.00,  0.90,  0.00,
-                -0.05, -0.20,  1.25 ]
+          ccm: [ 0.84, -0.07, -0.02,
+                 0.00,  0.68,  0.00,
+                -0.02, -0.07,  0.84 ]
         - ct: 6500
-          ccm: [ 1.20, -0.15, -0.05,
-                 0.00,  0.90,  0.00,
-                -0.05, -0.15,  1.20 ]
+          ccm: [ 0.82, -0.06, -0.01,
+                 0.00,  0.69,  0.00,
+                -0.01, -0.06,  0.82 ]
   - Adjust:
   - Agc:
 ...
